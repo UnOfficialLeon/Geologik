@@ -1,0 +1,207 @@
+// Schnee-Redistribution (Lawinendynamik) und Schmelze.
+//
+// Pro Kachel mit Schnee:
+//   1. Maximal-Schneedecke: Überschuss wird komprimiert und als Wasser freigegeben.
+//   2. Lawinenfluss: Schnee fließt proportional nach unten wenn das Gefälle
+//      snowCriticalSlope übersteigt (gewichtet nach Steilheit aller Nachbarn).
+//   3. Klimabasierte Schmelze: Wenn temp > snowMeltThreshold wird Schnee
+//      anteilig zu Wasser umgewandelt.
+#version 430 core
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct tile
+{
+  uint heights[4];  
+};
+
+layout(binding = 0, std430) readonly buffer InputTiles {
+  tile inTiles[];
+};
+
+layout(binding = 1, std430) buffer OutputTiles {
+  tile outTiles[];
+};
+
+layout(binding = 3, std430) readonly buffer TemperatureData {
+  float temperature[];
+};
+
+uniform uint width;
+uniform int useClimate;                // 1 = Temperatur für Schmelze aktiv
+uniform float snowMeltThreshold;       // Normalisierte Temp, ab der Schnee schmilzt [0..1]
+uniform float snowMeltRate;            // Schmelzanteil pro Grad über Threshold
+uniform float snowCriticalSlope;       // Minimales Gefälle für Schneefluss (Lawinenschwelle)
+uniform uint  maxSnowPerTile;          // Maximale Schneedicker (dm) bevor Kompression einsetzt
+uniform float snowFlowMaxFraction;     // Maximaler Anteil des Schnees der pro Schritt fließt
+uniform float snowDensityRatio;        // Wasser/Schnee-Dichte; Schmelzwasser-Konversion
+
+const uint mask = 0xFFFF;
+
+uint getTileHeight(tile t, uint layerType) {
+  uint idx = layerType / 2;
+  if ((layerType & 1u) == 1u)
+    return (t.heights[idx] >> 16) & mask;
+  else
+    return t.heights[idx] & mask;
+}
+
+uint getTotalHeight(tile t) {
+  uint total = 0;
+  for (uint i = 0; i < 4; i++) {
+    total += t.heights[i] & mask;
+    total += t.heights[i] >> 16;
+  }
+  return total;
+}
+
+void addTerrain(uint index, uint amount, uint layerType) {
+  if (amount == 0) return;
+  if ((layerType & 1u) == 0u) {
+    uint current = outTiles[index].heights[layerType / 2] & mask;
+    uint space = (current < 0xFFFFu) ? (0xFFFFu - current) : 0u;
+    uint safeAmount = min(amount, space);
+    if (safeAmount > 0) atomicAdd(outTiles[index].heights[layerType / 2], safeAmount);
+  } else {
+    uint current = (outTiles[index].heights[layerType / 2] >> 16) & mask;
+    uint space = (current < 0xFFFFu) ? (0xFFFFu - current) : 0u;
+    uint safeAmount = min(amount, space);
+    if (safeAmount > 0) atomicAdd(outTiles[index].heights[layerType / 2], safeAmount << 16);
+  }
+}
+
+void removeTerrain(uint index, uint amount, uint layerType) {
+  if (amount == 0) return;
+  uint val = (0x10000 - amount) & 0xFFFF;
+  if ((layerType & 1u) == 1u)
+    val <<= 16;
+  atomicAdd(outTiles[index].heights[layerType / 2], val);
+}
+
+const ivec2 neighbours[8] = ivec2[8](
+  ivec2(-1, -1), ivec2(-1, 0), ivec2(-1, 1),
+  ivec2(0, -1),               ivec2(0, 1),
+  ivec2(1, -1),  ivec2(1, 0),  ivec2(1, 1)
+);
+
+const float neighbourDistances[8] = float[8](
+  1.414, 1.0, 1.414,
+  1.0,        1.0,
+  1.414, 1.0, 1.414
+);
+
+void main()
+{
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= width || y >= width) return;
+  uint idx = y * width + x;
+  {
+    tile self = inTiles[idx];
+
+    uint selfSnow = getTileHeight(self, 0);
+    if (selfSnow == 0) return;
+
+    uint selfHeight = getTotalHeight(self);
+    ivec2 selfPos = ivec2(x, y);
+
+    // snowCommitted verfolgt, wie viel Schnee diese Kachel in diesem Schritt
+    // bereits bewegt/verarbeitet hat (verhindert doppelte Schmelze später).
+    uint snowCommitted = 0u;
+    uint snowHeight = selfSnow;
+
+    
+    if (snowHeight > maxSnowPerTile) {
+      uint excess = snowHeight - maxSnowPerTile;
+      atomicAdd(outTiles[idx].heights[0], (0x10000 - excess) & 0xFFFF);
+      
+      uint excessWater = uint(float(excess) * snowDensityRatio + 0.5);
+      uint waterSpace = 0xFFFFu - ((outTiles[idx].heights[0] >> 16) & mask);
+      excessWater = min(excessWater, waterSpace);
+      if (excessWater > 0) atomicAdd(outTiles[idx].heights[0], excessWater << 16);
+      snowCommitted += excess;
+      snowHeight = maxSnowPerTile;
+    }
+
+    // --- Lawinenfluss (Slope-gewichtete Verteilung) ---
+    // Schnee fließt proportional zur Steilheit aller Nachbarn mit überkritischem Gefälle.
+    float totalWeight = 0.0;
+    float weights[8];
+    int lowerNeighbors[8];
+    int lowerCount = 0;
+
+    for (int i = 0; i < 8; i++) {
+      ivec2 nPos = selfPos + neighbours[i];
+      
+      if (nPos.x < 0 || nPos.x >= int(width) || nPos.y < 0 || nPos.y >= int(width))
+        continue;
+
+      uint nIdx = uint(nPos.y) * width + uint(nPos.x);
+      uint nHeight = getTotalHeight(inTiles[nIdx]);
+
+      if (nHeight < selfHeight) {
+        float heightDiff = float(selfHeight - nHeight);
+        float distance = neighbourDistances[i];
+        float slope = heightDiff / distance;
+
+        if (slope > snowCriticalSlope) {
+          weights[lowerCount] = slope;
+          lowerNeighbors[lowerCount] = int(nIdx);
+          totalWeight += slope;
+          lowerCount++;
+        }
+      }
+    }
+
+    if (lowerCount > 0 && totalWeight > 0.0) {
+      // Nutze das maximale Gefälle aller Nachbarn als Maß für den Flussanteil.
+      float maxSlope = 0.0;
+      for (int i = 0; i < lowerCount; i++) {
+        maxSlope = max(maxSlope, weights[i]);
+      }
+
+      // Je steiler das Gelände, desto mehr Schnee fließt – bis snowFlowMaxFraction.
+      float flowFraction;
+      if (snowCriticalSlope != 0)
+        flowFraction = min(maxSlope / snowCriticalSlope, snowFlowMaxFraction);
+      else
+        flowFraction = min(maxSlope / 1.0, snowFlowMaxFraction);
+      uint snowToFlow = uint(float(snowHeight) * flowFraction + 0.5);
+      snowToFlow = min(snowToFlow, snowHeight);
+
+      if (snowToFlow > 0) {
+        snowCommitted += snowToFlow;
+        removeTerrain(idx, snowToFlow, 0u);
+
+        for (int i = 0; i < lowerCount; i++) {
+          float fraction = weights[i] / totalWeight;
+          uint snowAmount = uint(float(snowToFlow) * fraction + 0.5);
+          if (snowAmount > 0)
+            addTerrain(uint(lowerNeighbors[i]), snowAmount, 0u);
+        }
+      }
+    }
+
+    // --- Klimabasierte Schmelze ---
+    // Nur den Schnee schmelzen, der nicht bereits durch Fluss/Kompression
+    // verbucht wurde (snowCommitted), um doppelte Bilanzierung zu vermeiden.
+    if (useClimate == 1 && selfSnow > snowCommitted) {
+      float temp = temperature[idx];
+      if (temp > snowMeltThreshold) {
+        uint availableSnow = selfSnow - snowCommitted;
+        float meltFactor = snowMeltRate * (temp - snowMeltThreshold);
+        uint meltAmount = min(uint(float(availableSnow) * meltFactor), availableSnow);
+
+        if (meltAmount > 0) {
+          atomicAdd(outTiles[idx].heights[0], (0x10000 - meltAmount) & 0xFFFF);  // Schnee reduzieren
+          
+          // Schmelzwasser hat kleineres Volumen als Schnee (snowDensityRatio).
+          uint meltWater = uint(float(meltAmount) * snowDensityRatio + 0.5);
+          uint waterSpace = 0xFFFFu - ((outTiles[idx].heights[0] >> 16) & mask);
+          uint safeWater = min(meltWater, waterSpace);  // Überlauf des Water-Short verhindern
+          if (safeWater > 0) atomicAdd(outTiles[idx].heights[0], safeWater << 16);
+        }
+      }
+    }
+  }
+}

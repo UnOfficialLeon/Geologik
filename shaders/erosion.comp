@@ -1,0 +1,274 @@
+// Hydraulische Erosion und Wasserfluss Schritt.
+//
+// Pro Kachel mit Wasser:
+//   1. Verdunstung (anteilig, temperaturverstärkt)
+//   2. Finde den niedrigsten Nachbarn (D4 oder D8)
+//   3. Erode den obersten Gesteinsschicht-Layer entsprechend Gefälle und Materialthärte
+//   4. Bewege einen Teil des Wassers zum niedrigsten Nachbarn
+//
+// Liest aus einem Read-Buffer (InputTiles) und schreibt in einen Write-Buffer (OutputTiles).
+// Beide Müssen vor dem Dispatch mit demselben Datenstand initialisiert sein.
+#version 430 core
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct tile
+{
+  uint heights[4];  
+};
+
+layout(binding = 0, std430) readonly buffer InputTiles {
+  tile inTiles[];
+};
+
+layout(binding = 1, std430) buffer OutputTiles {
+  tile outTiles[];
+};
+
+layout(binding = 2, std430) readonly buffer MoistureData {
+  float moisture[];
+};
+
+layout(binding = 3, std430) readonly buffer TemperatureData {
+  float temperature[];
+};
+
+uniform uint width;
+uniform int useClimate;                  // 1 = Feuchte/Temp-Maps aktiv
+uniform float moistureErosionFactor;     // Minimum-Erosionsfaktor bei trockenen Zellen [0..1]
+uniform float tempEvaporationFactor;     // Verdunstungsverstärkung pro Temperatureinheit
+uniform float baseEvaporationRate;       // Basis-Verdunstungsanteil des Wassers pro Iteration
+uniform int flowMethod;                  // 0 = D4 (Kreuzgitter), 1 = D8 (alle 8 Nachbarn)
+
+uniform float erosionStrength;           // Basisstärke der Erosion (vor Härte-Modifikation)
+uniform float waterFlowRate;             // Anteil des Höhenunterschieds, der als Wasser fließt
+uniform float depositionSlope;           // Unter diesem Gefälle wird kein Material erodiert
+uniform float waterErosionBoostThreshold; // Ab dieser Wassermenge (dm) greift der Boost
+uniform float waterErosionMaxBoost;      // Maximaler Multiplikator des Wasser-Erosions-Boosts
+uniform uint  waterFlowHeightDivisor;    // Teiler für den Wasserfluss-Höhenunterschied
+
+const uint mask = 0xFFFF;
+
+// Gibt die relative Härte eines Materials zurück.
+// Weichere Materialien (Gras, Boden) werden schneller erodiert als hartes Gestein.
+float getMaterialHardness(uint layerType) {
+  if (layerType == 0u) return 0.01;  // Schnee: kaum Widerstand
+  if (layerType == 2u) return 0.8;   // Gras
+  if (layerType == 3u) return 0.4;   // Boden (weich)
+  if (layerType == 4u) return 0.3;   // Sand (sehr weich)
+  if (layerType == 5u) return 1.5;   // Kalkstein
+  if (layerType == 6u) return 2.5;   // Stein
+  if (layerType == 7u) return 10.0;  // Grundgestein: Erosion praktisch null
+  return 1.0;
+}
+
+uint getTileHeight(tile t, uint layerType) {
+  uint idx = layerType / 2;
+  if ((layerType & 1u) == 1u)
+    return (t.heights[idx] >> 16) & mask;
+  else
+    return t.heights[idx] & mask;
+}
+
+uint getTotalHeight(tile t) {
+  uint total = 0;
+  for (uint i = 0; i < 4; i++) {
+    total += t.heights[i] & mask;
+    total += t.heights[i] >> 16;
+  }
+  return total;
+}
+
+void addTerrain(uint index, uint amount, uint layerType) {
+  if (amount == 0) return;
+  if ((layerType & 1u) == 0u) {
+    
+    uint current = outTiles[index].heights[layerType / 2] & mask;
+    uint space = (current < 0xFFFFu) ? (0xFFFFu - current) : 0u;
+    uint safeAmount = min(amount, space);
+    if (safeAmount > 0) atomicAdd(outTiles[index].heights[layerType / 2], safeAmount);
+  } else {
+    
+    uint current = (outTiles[index].heights[layerType / 2] >> 16) & mask;
+    uint space = (current < 0xFFFFu) ? (0xFFFFu - current) : 0u;
+    uint safeAmount = min(amount, space);
+    if (safeAmount > 0) atomicAdd(outTiles[index].heights[layerType / 2], safeAmount << 16);
+  }
+}
+
+// Subtrahiert Terrain atomisch. Verwendet den 16-Bit-Overflow-Trick:
+// (0x10000 - amount) mod 65536 entspricht der negativen Zahl im unsigned-Raum.
+void removeTerrain(uint index, uint amount, uint layerType) {
+  if (amount == 0) return;
+  uint val = (0x10000 - amount) & 0xFFFF;
+  if ((layerType & 1u) == 1u)
+    val <<= 16;
+  atomicAdd(outTiles[index].heights[layerType / 2], val);
+}
+
+// D8: alle 8 Nachbarn (inkl. Diagonalen). Diagonale Distanz = sqrt(2) ≈ 1.414.
+const ivec2 neighbours[8] = ivec2[8](
+  ivec2(-1, -1), ivec2(-1, 0), ivec2(-1, 1),
+  ivec2(0, -1), ivec2(0, 1),
+  ivec2(1, -1), ivec2(1, 0), ivec2(1, 1)
+);
+
+// D4: nur die 4 orthogonalen Nachbarn. Schneller, aber weniger realistisch.
+const ivec2 neighboursD4[4] = ivec2[4](
+  ivec2(-1, 0), ivec2(0, 1), ivec2(1, 0), ivec2(0, -1)
+);
+
+const float neighbourDistances[8] = float[8](
+  1.414, 1.0, 1.414,
+  1.0, 1.0,
+  1.414, 1.0, 1.414
+);
+
+const float neighbourDistancesD4[4] = float[4](
+  1.0, 1.0, 1.0, 1.0
+);
+
+void main()
+{
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= width || y >= width) return;
+  uint idx = y * width + x;
+  {
+    
+    
+    tile self = inTiles[idx];
+
+    uint selfWater = getTileHeight(self, 1);  // Wasser: Layer-Index 1
+    if (selfWater == 0) return;  // Keine Arbeit ohne Wasser
+
+    uint selfHeight = getTotalHeight(self);
+    ivec2 selfPos = ivec2(x, y);
+
+    
+    if (selfWater > 0 && baseEvaporationRate > 0.0)
+    {
+      // Direkte Verdunstung vor dem Fließen: verhindert, dass kleines Wasser endlos wandert.
+      float evapAmountFloat = float(selfWater) * baseEvaporationRate;
+      
+      if (useClimate == 1) {
+        float temp = temperature[idx];
+        // Temperatur verstärkt Verdunstung mit linearem Faktor.
+        evapAmountFloat *= (1.0 + temp * tempEvaporationFactor * 2.0);
+      }
+      
+      uint evapAmount = uint(evapAmountFloat + 0.5);
+      evapAmount = min(evapAmount, selfWater);
+      
+      if (evapAmount > 0) {
+        uint evapVal = ((0x10000 - evapAmount) & 0xFFFF) << 16;
+        atomicAdd(outTiles[idx].heights[0], evapVal);
+        selfWater -= evapAmount;
+      }
+    }
+
+    // --- Wasserfluss und Erosion ---
+    if (selfWater > 0 && (flowMethod == 0 || flowMethod == 1)) {
+      int minNeighborIdx = -1;
+      uint minNeighborHeight = 1 << 24;
+      int minNeighborDir = 0;  
+      int neighborCount = (flowMethod == 0) ? 4 : 8;
+
+      
+      for (int i = 0; i < neighborCount; i++)
+      {
+        ivec2 offset_vec = (flowMethod == 0) ? neighboursD4[i] : neighbours[i];
+        ivec2 tilePos = selfPos + offset_vec;
+
+        // Grenzprüfung: Kacheln außerhalb der Karte werden übersprungen.
+        if (tilePos.x < 0 || tilePos.x >= int(width) || tilePos.y < 0 || tilePos.y >= int(width))
+          continue;
+
+        uint tileIdx = uint(tilePos.y) * width + uint(tilePos.x);
+        tile t = inTiles[tileIdx];
+        uint height = getTotalHeight(t);
+
+        if (height < minNeighborHeight)
+        {
+          minNeighborHeight = height;
+          minNeighborIdx = int(tileIdx);
+          minNeighborDir = i;  
+        }
+      }
+
+      
+      if (minNeighborIdx >= 0 && selfHeight > minNeighborHeight)
+      {
+        uint heightDiff = selfHeight - minNeighborHeight;
+        
+        // Finde den erosionsfähigen Layer direkt unter dem Wasser (kein Schnee).
+        int terrainLayerBeneath = -1;
+        
+        for (int layer = 2; layer <= 6; layer++) {  // Layer 2-6: Gras bis Stein
+          uint layerHeight = getTileHeight(self, uint(layer));
+          if (layerHeight > 0) {
+            terrainLayerBeneath = layer;
+            break;
+          }
+        }
+        
+        // Schnee schützt den darunterliegenden Boden vor Erosion.
+        uint snowProtection = getTileHeight(self, 0);
+        if (terrainLayerBeneath >= 0 && snowProtection == 0) {
+          
+          float distance = (flowMethod == 0) ? neighbourDistancesD4[minNeighborDir] : neighbourDistances[minNeighborDir];
+          float slope = float(heightDiff) / distance;
+          
+          // Unterer Slope-Grenzwert: kein Abtrag bei fast horizontalem Gelände.
+          if (slope < depositionSlope) {
+            // Nur Wasserfluss, keine Erosion bei überschrittenem Gefälle
+          }
+          
+          else {
+            float erosionAmountFloat = erosionStrength;
+            
+            float hardness = getMaterialHardness(uint(terrainLayerBeneath));
+            erosionAmountFloat /= hardness;  // Härteres Material → weniger Erosion
+            
+            // Mehr Wasser erhöht die Erosionskraft bis zum Boost-Limit.
+            float waterFactor = min(float(selfWater) / waterErosionBoostThreshold, waterErosionMaxBoost);
+            erosionAmountFloat *= waterFactor;
+            
+            
+            if (useClimate == 1) {
+              // Trockenes Klima reduziert Erosion; feuchtes verstärkt sie.
+              float moistureFactor = moistureErosionFactor + 
+                                     (1.0 - moistureErosionFactor) * moisture[idx];
+              erosionAmountFloat *= moistureFactor;
+            }
+            
+            uint erosionAmount = uint(erosionAmountFloat + 0.5);
+            uint terrainHeight = getTileHeight(self, uint(terrainLayerBeneath));
+            erosionAmount = min(erosionAmount, terrainHeight);
+            
+            if (erosionAmount > 0) {
+              removeTerrain(idx, erosionAmount, uint(terrainLayerBeneath));
+              addTerrain(uint(minNeighborIdx), erosionAmount, uint(terrainLayerBeneath));
+            }
+          }
+        }
+        
+        // --- Wasserfluss ---
+        // Bewege einen Anteil des Höhenunterschieds als Wasser zum niedrigsten Nachbarn.
+        uint waterDiff   = min(heightDiff / waterFlowHeightDivisor, selfWater);
+        uint waterToFlow = uint(float(waterDiff) * waterFlowRate + 0.5);
+        waterToFlow = min(waterToFlow, selfWater);  // Nicht mehr fließen als vorhanden
+        
+        if (waterToFlow > 0) {
+          uint removeVal = ((0x10000 - waterToFlow) & 0xFFFF) << 16;
+          atomicAdd(outTiles[idx].heights[0], removeVal);
+          uint addVal = waterToFlow << 16;
+          atomicAdd(outTiles[uint(minNeighborIdx)].heights[0], addVal);
+        }
+      }
+    }
+    
+    
+
+  }
+}

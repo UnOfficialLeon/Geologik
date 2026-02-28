@@ -1,0 +1,99 @@
+// Simuliert Niederschlag pro Kachel: klimabasiert oder uniform.
+// Fällt die Temperatur unter snowFallThreshold, wird Schnee akkumuliert;
+// andernfalls wird Wasser hinzugefügt. Schneeschmelze findet ausschließlich
+// in snow.comp statt, um doppelte Verarbeitung zu vermeiden.
+#version 430 core
+
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct tile
+{
+  uint heights[4];  
+};
+
+layout(binding = 0, std430) buffer data 
+{
+  tile tiles[];
+};
+
+layout(binding = 1, std430) readonly buffer MoistureData {
+  float effectiveMoisture[];
+};
+
+layout(binding = 2, std430) readonly buffer TemperatureData {
+  float effectiveTemperature[];
+};
+
+uniform uint width;
+uniform uint hashValue;
+uniform float rainAmount;         
+uniform int useClimate;           
+uniform float snowFallThreshold;  
+uniform float snowMeltThreshold;  
+uniform float snowMeltRate;       
+uniform float rainRandomBase;     
+uniform float rainRandomRange;    
+uniform float snowDensityRatio;   
+
+const uint mask = 0xFFFF;
+const uint phi = 0x61C88647;  // Weyl-Sequenz-Konstante für gleichmäßige Bit-Verteilung
+
+// PCG Hash: erzeugt hochqualitative Pseudozufallszahlen aus einem Integer-Seed.
+uint pcg_hash(uint x)
+{
+  uint state = x * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
+}
+
+// Kombiniert Kachelkoordinaten und Simulations-Frame-Hash zu einem Zufallswert.
+uint hash(uint x, uint y, uint v)
+{
+  return pcg_hash(((x * phi + y) * phi + v) * phi);
+}
+
+void main()
+{
+  uint x = gl_GlobalInvocationID.x;
+  uint y = gl_GlobalInvocationID.y;
+  if (x >= width || y >= width) return;
+  uint idx = y * width + x;
+  {
+    uint rand = hash(x, y, hashValue);
+
+    // Räumliche Variation der Niederschlagsmenge verhindert ein gleichförmiges Rastermuster.
+    float randFactor = rainRandomBase + rainRandomRange * (float(rand & 0xFFu) / 255.0);
+    
+    float rainfall = rainAmount * randFactor;
+    
+    if (useClimate == 1) {
+      float moistureFactor = effectiveMoisture[idx];
+      rainfall *= moistureFactor;
+      float temperature = effectiveTemperature[idx];
+
+      
+      
+      if (temperature < snowFallThreshold) {
+        // Schnee ist weniger dicht als Wasser → mehr Volumen pro dm Niederschlag.
+        uint snowToAdd = uint(rainfall / snowDensityRatio + 0.5);
+        if (snowToAdd > 0u) {
+            atomicAdd(tiles[idx].heights[0], snowToAdd);  // Schnee in Bits [15:0]
+        }
+      } else {
+        uint waterToAdd = uint(rainfall + 0.5);  // Runden statt truncate
+        if (waterToAdd > 0u) {
+            atomicAdd(tiles[idx].heights[0], waterToAdd << 16);  // Wasser in Bits [31:16]
+        }
+      }
+
+      
+      
+    } else {
+      
+      uint waterToAdd = uint(rainfall + 0.5); 
+      if (waterToAdd > 0u) {
+        atomicAdd(tiles[idx].heights[0], waterToAdd << 16);
+      }
+    }
+  }
+}

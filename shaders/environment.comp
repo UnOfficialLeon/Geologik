@@ -1,0 +1,108 @@
+// Verarbeitet passive Umweltprozesse pro Zeile des Terrains:
+// - Schneeschmelze durch Temperatur (optional klimabasiert)
+// - Wasserverdunstung (absolut oder relativ, optional temperaturabhängig)
+// Wird einmal pro Erosionsiteration vor dem Erosionsschritt ausgeführt.
+#version 430 core
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct tile
+{
+  uint heights[4];  
+};
+
+layout(binding = 0, std430) buffer data 
+{
+  tile tiles[];
+};
+
+layout(binding = 1, std430) readonly buffer TemperatureData {
+  float temperature[];
+};
+
+uniform uint width;
+uniform int meltSnow;            // 1 = Schneeschmelze aktiv
+uniform int evaporateWater;      // 1 = Verdunstung aktiv
+uniform int useTemperature;      // 1 = Temperatur beeinflusst Rate
+uniform float meltRate;          // Basis-Schmelzrate (Anteil pro Iteration)
+uniform float meltBoost;         // Temp-Skalierungsfaktor für Schmelzrate
+uniform float evaporationAmount; // Absolute oder relative Verdunstungsmenge
+uniform int evaporationMode;     // 0 = absolut (dm), 1 = relativ (Anteil des Wassers)
+uniform float evaporationBoost;  // Temp-Skalierungsfaktor für Verdunstung
+uniform float snowDensityRatio;  // Wasser/Schnee-Dichte – 1 dm Schnee → ratio dm Wasser
+
+const uint mask = 0xFFFF;
+
+void main()
+{
+  uint lineIdx = gl_GlobalInvocationID.x;
+  uint y = lineIdx;
+  uint offset = lineIdx * width;
+
+  for (uint x = 0; x < width; x++)
+  {
+    uint idx = offset + x;
+    
+    
+    
+    uint snowHeight  = tiles[idx].heights[0] & mask;   // Schnee in Bits [15:0]
+    uint waterHeight = tiles[idx].heights[0] >> 16;    // Wasser in Bits [31:16]
+    
+    
+    if (meltSnow == 1 && snowHeight > 0)
+    {
+      float effectiveMeltRate = meltRate;
+      
+      
+      if (useTemperature == 1) {
+        float temp = temperature[idx];  // Normalisierter Wert [0..1]; höher = wärmer
+        effectiveMeltRate *= (1.0 + temp * meltBoost);  // Lineare Temperaturverstärkung
+      }
+      
+      
+      uint meltAmount = uint(float(snowHeight) * effectiveMeltRate + 0.5);
+      meltAmount = max(meltAmount, 1u);  // Mindestens 1 dm schmelzen, wenn Schmelze aktiv
+      meltAmount = min(meltAmount, snowHeight);  // Nicht mehr schmelzen als vorhanden  
+      
+      if (meltAmount > 0) {
+        // Atomare Addition mit Zweierkomplement-Trick: Subtraktion über Overflow.
+        // heights[0] hält Snow (low) und Water (high) gepackt in einem uint32.
+        uint loVal = (0x10000 - meltAmount) & 0xFFFF;  // Schnee reduzieren
+        
+        uint meltWater = uint(float(meltAmount) * snowDensityRatio + 0.5);
+        uint hiVal = meltWater << 16;  // Schmelzwasser erhöhen
+        uint val = hiVal | loVal;
+        atomicAdd(tiles[idx].heights[0], val);
+      }
+    }
+    
+    
+    if (evaporateWater == 1 && waterHeight > 0)
+    {
+      uint evapAmount;
+      
+      if (evaporationMode == 0) {
+        // Absoluter Modus: feste dm pro Iteration, unabhängig vom Wasserstand.
+        evapAmount = uint(evaporationAmount + 0.5);
+      } else {
+        // Relativer Modus: Anteil des vorhandenen Wassers verdunstet.
+        evapAmount = uint(float(waterHeight) * evaporationAmount + 0.5);
+        evapAmount = max(evapAmount, 1u);  // Mindestens 1 dm pro Iteration
+      }
+      
+      
+      if (useTemperature == 1) {
+        float temp = temperature[idx];
+        evapAmount = uint(float(evapAmount) * (1.0 + temp * evaporationBoost) + 0.5);
+      }
+      
+      evapAmount = min(evapAmount, waterHeight);  // Nicht mehr verdunsten als vorhanden
+      
+      if (evapAmount > 0) {
+        // Wasser-Bits liegen im oberen Short; Subtraktion per Overflow im High-Word.
+        uint val = ((0x10000 - evapAmount) & 0xFFFF) << 16;
+        atomicAdd(tiles[idx].heights[0], val);
+      }
+    }
+  }
+}

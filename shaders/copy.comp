@@ -1,0 +1,25 @@
+// Kopiert einen SSBO-Puffer elementweise in einen anderen.
+// Wird verwendet, um am Anfang einer Erosionsiteration den aktuellen
+// Zustand in den Read-Buffer zu sichern (Double-Buffering).
+#version 430 core
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer InputData {
+  uint inData[];
+};
+
+layout(binding = 1, std430) buffer OutputData {
+  uint outData[];
+};
+
+uniform uint elementCount;  
+
+void main()
+{
+  uint idx = gl_GlobalInvocationID.x;
+  
+  if (idx < elementCount) {
+    outData[idx] = inData[idx];
+  }
+}
